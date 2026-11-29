@@ -1,0 +1,91 @@
+name: Notify CodeLocal release by email
+
+on:
+  workflow_run:
+    workflows: ["Publish CodeLocal to npm"]
+    types: [completed]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: codelocal-release-email-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    if: >-
+      github.repository == 'codelocal-cloud/codelocal' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout released commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Resolve released version
+        id: release
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          tag="$(git tag --points-at "$HEAD_SHA" --list 'codelocal-v*' | sort -V | tail -n 1 || true)"
+          if [[ -z "$tag" ]]; then
+            echo "notify=false" >> "$GITHUB_OUTPUT"
+            echo "Successful prepare run has no release tag at $HEAD_SHA; the immutable tag publish run will send the notification."
+            exit 0
+          fi
+          version="${tag#codelocal-v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release version: $version" >&2
+            exit 1
+          fi
+          package_version="$(node -p "require('./package.json').version")"
+          runtime_version="$(sed -n 's/^const Version = "\([^"]*\)"$/\1/p' internal/version/version.go)"
+          if [[ "$package_version" != "$version" || "$runtime_version" != "$version" ]]; then
+            echo "Release notification source mismatch: tag=$version package=$package_version runtime=$runtime_version" >&2
+            exit 1
+          fi
+          echo "notify=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Notify registered users
+        if: steps.release.outputs.notify == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+          OIDC_AUDIENCE: codelocal-release-notify
+        run: |
+          set -euo pipefail
+          oidc_json="$(curl --fail-with-body --silent --show-error \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${OIDC_AUDIENCE}")"
+          oidc_token="$(OIDC_JSON="$oidc_json" node -e 'process.stdout.write(JSON.parse(process.env.OIDC_JSON).value || "")')"
+          if [[ -z "$oidc_token" ]]; then
+            echo 'GitHub OIDC token was empty.' >&2
+            exit 1
+          fi
+          payload="$(node -e 'process.stdout.write(JSON.stringify({version: process.env.VERSION, commit: process.env.COMMIT_SHA}))')"
+          curl --fail-with-body \
+            --retry 12 \
+            --retry-all-errors \
+            --retry-delay 5 \
+            --connect-timeout 10 \
+            --max-time 30 \
+            -H "Authorization: Bearer $oidc_token" \
+            -H 'Content-Type: application/json' \
+            --data "$payload" \
+            https://codelocal.cloud/internal/releases/notify
