@@ -5,6 +5,7 @@
     "dockerfilePath": "Dockerfile",
     "watchPatterns": [
       "cmd/codelocal-cloud/**",
+      "internal/mcpimageprobe/**",
       "internal/clientupdate/**",
       "internal/cloud/**",
       "internal/cloudserver/**",
